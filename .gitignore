@@ -15,6 +15,9 @@ airflow.db/
 data/bronze/*
 data/silver/*
 
+# Documentation
+docs/
+
 # IDE
 .vscode/
 .idea/
