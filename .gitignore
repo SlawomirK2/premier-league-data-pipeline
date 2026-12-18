@@ -6,6 +6,12 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+.env
+.pytest_cache/
+*.pyc
+
+!data/bronze/.gitkeep
+!data/silver/.gitkeep
 
 # Airflow
 logs/
