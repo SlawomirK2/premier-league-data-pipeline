@@ -1,4 +1,5 @@
 import os
+import pandas as pd
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -56,6 +57,48 @@ def test_database_connection():
         result = connection.execute(text("SELECT 1"))
         print(f"Database connection successful: {result.scalar()}")
 
+def get_or_create_season(connection, season_code, start_year, end_year):
+    """Add a season if missing and return its ID."""
+
+    connection.execute(
+        text("""
+            INSERT INTO gold.dim_seasons (
+                season_code, start_year, end_year, created_at
+            )
+            VALUES (
+                :season_code, :start_year, :end_year, CURRENT_TIMESTAMP
+            )
+            ON CONFLICT (season_code) DO NOTHING
+        """),
+        {
+            "season_code": season_code,
+            "start_year": start_year,
+            "end_year": end_year,
+        },
+    )
+
+    result = connection.execute(
+        text("""
+            SELECT season_id
+            FROM gold.dim_seasons
+            WHERE season_code = :season_code
+        """),
+        {"season_code": season_code},
+    )
+
+    return result.scalar_one()
 
 if __name__ == "__main__":
-    test_database_connection()
+    engine = get_database_engine()
+
+    with engine.begin() as connection:
+        season_id = get_or_create_season(
+            connection=connection,
+            season_code="2425",
+            start_year=2024,
+            end_year=2025,
+        )
+
+        print(f"Season 2425 loaded. season_id: {season_id}")
+
+    engine.dispose()
