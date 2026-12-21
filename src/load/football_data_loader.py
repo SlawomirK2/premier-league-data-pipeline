@@ -88,17 +88,47 @@ def get_or_create_season(connection, season_code, start_year, end_year):
 
     return result.scalar_one()
 
+def load_teams(connection, matches):
+    """Add unique teams and return their IDs."""
+
+    teams = pd.concat(
+        [matches["home_team"], matches["away_team"]]
+    ).dropna().unique()
+
+    for team in teams:
+        connection.execute(
+            text("""
+                INSERT INTO gold.dim_teams (team_name, created_at)
+                VALUES (:team_name, CURRENT_TIMESTAMP)
+                ON CONFLICT (team_name) DO NOTHING
+            """),
+            {"team_name": team},
+        )
+
+    result = connection.execute(
+        text("""
+            SELECT team_name, team_id
+            FROM gold.dim_teams
+        """)
+    )
+
+    return dict(result.all())
+
 if __name__ == "__main__":
+    silver_path = (
+        PROJECT_ROOT
+        / "data"
+        / "silver"
+        / "football_data"
+        / "premier_league_2024_2025_matches.csv"
+    )
+
+    matches = pd.read_csv(silver_path)
     engine = get_database_engine()
 
     with engine.begin() as connection:
-        season_id = get_or_create_season(
-            connection=connection,
-            season_code="2425",
-            start_year=2024,
-            end_year=2025,
-        )
+        team_ids = load_teams(connection, matches)
 
-        print(f"Season 2425 loaded. season_id: {season_id}")
+    print(f"Teams in database: {len(team_ids)}")
 
     engine.dispose()
