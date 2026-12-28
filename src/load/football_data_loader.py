@@ -114,7 +114,273 @@ def load_teams(connection, matches):
 
     return dict(result.all())
 
+def load_dates(connection, matches):
+    """Add unique match dates to dim_dates."""
+
+    dates = pd.to_datetime(
+        matches["match_date"],
+        errors="raise"
+    ).drop_duplicates()
+
+    for match_date in dates:
+        date_key = int(match_date.strftime("%Y%m%d"))
+
+        connection.execute(
+            text("""
+                INSERT INTO gold.dim_dates (
+                    date_key,
+                    full_date,
+                    year_number,
+                    month_number,
+                    day_number,
+                    day_of_week
+                )
+                VALUES (
+                    :date_key,
+                    :full_date,
+                    :year_number,
+                    :month_number,
+                    :day_number,
+                    :day_of_week
+                )
+                ON CONFLICT (full_date) DO NOTHING
+            """),
+            {
+                "date_key": date_key,
+                "full_date": match_date.date(),
+                "year_number": match_date.year,
+                "month_number": match_date.month,
+                "day_number": match_date.day,
+                "day_of_week": match_date.isoweekday(),
+            },
+        )
+
+    result = connection.execute(
+        text("""
+            SELECT COUNT(*)
+            FROM gold.dim_dates
+        """)
+    )
+
+    return result.scalar_one()
+
+def load_match_results(connection):
+    """Load H/D/A lookup values into dim_match_results."""
+
+    results = [
+        ("H", "Home Win", "Wygrana gospodarzy"),
+        ("D", "Draw", "Remis"),
+        ("A", "Away Win", "Wygrana gości"),
+    ]
+
+    for code, name, name_pl in results:
+        connection.execute(
+            text("""
+                INSERT INTO gold.dim_match_results (
+                    result_code,
+                    result_name,
+                    result_name_pl
+                )
+                VALUES (
+                    :result_code,
+                    :result_name,
+                    :result_name_pl
+                )
+                ON CONFLICT (result_code) DO NOTHING
+            """),
+            {
+                "result_code": code,
+                "result_name": name,
+                "result_name_pl": name_pl,
+            },
+        )
+
+
+def clean_value(value):
+    """Convert pandas/numpy values into values accepted by PostgreSQL."""
+
+    if pd.isna(value):
+        return None
+
+    if hasattr(value, "item"):
+        return value.item()
+
+    return value
+
+
+def load_fact_matches(connection, matches, season_id, team_ids):
+    """Load match-level records into gold.fact_matches."""
+
+    loaded_count = 0
+
+    for _, row in matches.iterrows():
+        match_date = pd.to_datetime(row["match_date"]).date()
+
+        home_team = row["home_team"]
+        away_team = row["away_team"]
+
+        source_match_key = (
+            f"football_data:2425:{match_date}:"
+            f"{home_team}:{away_team}"
+        )
+
+        result = connection.execute(
+            text("""
+                INSERT INTO gold.fact_matches (
+                    source_name,
+                    source_match_key,
+                    season_id,
+                    match_date,
+                    home_team_id,
+                    away_team_id,
+                    home_goals,
+                    away_goals,
+                    full_time_result,
+                    half_time_home_goals,
+                    half_time_away_goals,
+                    referee,
+                    created_at,
+                    updated_at
+                )
+                VALUES (
+                    'football_data',
+                    :source_match_key,
+                    :season_id,
+                    :match_date,
+                    :home_team_id,
+                    :away_team_id,
+                    :home_goals,
+                    :away_goals,
+                    :full_time_result,
+                    :half_time_home_goals,
+                    :half_time_away_goals,
+                    :referee,
+                    CURRENT_TIMESTAMP,
+                    CURRENT_TIMESTAMP
+                )
+                ON CONFLICT (source_match_key) DO NOTHING
+                RETURNING match_id
+            """),
+            {
+                "source_match_key": source_match_key,
+                "season_id": season_id,
+                "match_date": match_date,
+                "home_team_id": team_ids[home_team],
+                "away_team_id": team_ids[away_team],
+                "home_goals": clean_value(row["home_goals"]),
+                "away_goals": clean_value(row["away_goals"]),
+                "full_time_result": clean_value(row["full_time_result"]),
+                "half_time_home_goals": clean_value(
+                    row["half_time_home_goals"]
+                ),
+                "half_time_away_goals": clean_value(
+                    row["half_time_away_goals"]
+                ),
+                "referee": clean_value(row["referee"]),
+            },
+        )
+
+        match_id = result.scalar_one_or_none()
+
+        if match_id is None:
+            match_id = connection.execute(
+                text("""
+                    SELECT match_id
+                    FROM gold.fact_matches
+                    WHERE source_match_key = :source_match_key
+                """),
+                {"source_match_key": source_match_key},
+            ).scalar_one()
+
+        loaded_count += 1
+
+        load_match_team_stats(
+            connection,
+            match_id,
+            team_ids[home_team],
+            team_ids[away_team],
+            row,
+        )
+
+    return loaded_count
+
+
+def load_match_team_stats(
+    connection,
+    match_id,
+    home_team_id,
+    away_team_id,
+    row,
+):
+    """Load home and away team statistics for one match."""
+
+    stats_mapping = [
+        ("shots", "home_shots", "away_shots"),
+        ("shots_on_target", "home_shots_on_target", "away_shots_on_target"),
+        ("corners", "home_corners", "away_corners"),
+        ("fouls", "home_fouls", "away_fouls"),
+        ("yellow_cards", "home_yellow_cards", "away_yellow_cards"),
+        ("red_cards", "home_red_cards", "away_red_cards"),
+    ]
+
+    teams = [
+        (home_team_id, True),
+        (away_team_id, False),
+    ]
+
+    for team_id, is_home in teams:
+        stats = {}
+
+        for target_column, home_column, away_column in stats_mapping:
+            source_column = home_column if is_home else away_column
+            stats[target_column] = clean_value(row[source_column])
+
+        connection.execute(
+            text("""
+                INSERT INTO gold.fact_team_match_stats (
+                    match_id,
+                    team_id,
+                    is_home,
+                    shots,
+                    shots_on_target,
+                    corners,
+                    fouls,
+                    yellow_cards,
+                    red_cards,
+                    created_at
+                )
+                VALUES (
+                    :match_id,
+                    :team_id,
+                    :is_home,
+                    :shots,
+                    :shots_on_target,
+                    :corners,
+                    :fouls,
+                    :yellow_cards,
+                    :red_cards,
+                    CURRENT_TIMESTAMP
+                )
+                ON CONFLICT (match_id, team_id)
+                DO UPDATE SET
+                    is_home = EXCLUDED.is_home,
+                    shots = EXCLUDED.shots,
+                    shots_on_target = EXCLUDED.shots_on_target,
+                    corners = EXCLUDED.corners,
+                    fouls = EXCLUDED.fouls,
+                    yellow_cards = EXCLUDED.yellow_cards,
+                    red_cards = EXCLUDED.red_cards
+            """),
+            {
+                "match_id": match_id,
+                "team_id": team_id,
+                "is_home": is_home,
+                **stats,
+            },
+        )
+
 if __name__ == "__main__":
+
     silver_path = (
         PROJECT_ROOT
         / "data"
@@ -123,12 +389,46 @@ if __name__ == "__main__":
         / "premier_league_2024_2025_matches.csv"
     )
 
+    print("Reading Silver data...")
     matches = pd.read_csv(silver_path)
+
     engine = get_database_engine()
 
-    with engine.begin() as connection:
-        team_ids = load_teams(connection, matches)
+    try:
+        with engine.begin() as connection:
 
-    print(f"Teams in database: {len(team_ids)}")
+            print("Loading dimensions...")
 
-    engine.dispose()
+            season_id = get_or_create_season(
+                connection,
+                season_code="2425",
+                start_year=2024,
+                end_year=2025,
+            )
+
+            team_ids = load_teams(connection, matches)
+            load_dates(connection, matches)
+            load_match_results(connection)
+
+            print("Loading fact tables...")
+
+            loaded_count = load_fact_matches(
+                connection,
+                matches,
+                season_id,
+                team_ids,
+            )
+
+            print("Loading completed.")
+
+        print(f"Season ID: {season_id}")
+        print(f"Teams: {len(team_ids)}")
+        print(f"Matches processed: {loaded_count}")
+        print(f"Expected team statistics: {loaded_count * 2}")
+
+    except Exception as error:
+        print(f"Loading failed: {error}")
+        raise
+
+    finally:
+        engine.dispose()
