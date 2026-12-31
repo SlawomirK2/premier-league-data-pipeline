@@ -267,3 +267,83 @@ def test_load_fact_matches_existing_match():
     assert loaded_count == 1
     assert connection.execute.call_count == 2
     mock_stats.assert_called_once()
+
+
+def test_start_etl_run():
+    """A new ETL run should be created and its ID returned."""
+
+    connection = Mock()
+    connection.execute.return_value.scalar_one.return_value = 1
+
+    run_id = loader.start_etl_run(
+        connection,
+        source_name="football_data",
+        season_code="2425",
+    )
+
+    assert run_id == 1
+    connection.execute.assert_called_once()
+
+    parameters = connection.execute.call_args.args[1]
+
+    assert parameters["source_name"] == "football_data"
+    assert parameters["season_code"] == "2425"
+
+    sql_query = str(connection.execute.call_args.args[0])
+
+    assert "'RUNNING'" in sql_query
+    assert "RETURNING run_id" in sql_query
+
+
+def test_complete_etl_run():
+    """A successful ETL run should be marked as SUCCESS."""
+
+    connection = Mock()
+
+    loader.complete_etl_run(
+        connection,
+        run_id=1,
+        records_extracted=380,
+        records_loaded=380,
+    )
+
+    connection.execute.assert_called_once()
+
+    parameters = connection.execute.call_args.args[1]
+
+    assert parameters["run_id"] == 1
+    assert parameters["records_extracted"] == 380
+    assert parameters["records_loaded"] == 380
+
+    sql_query = str(connection.execute.call_args.args[0])
+
+    assert "SUCCESS" in sql_query
+    assert "finished_at" in sql_query
+    assert "error_message = NULL" in sql_query
+
+
+def test_fail_etl_run():
+    """A failed ETL run should be marked as FAILED."""
+
+    connection = Mock()
+
+    error_message = "Database connection failed"
+
+    loader.fail_etl_run(
+        connection,
+        run_id=1,
+        error_message=error_message,
+    )
+
+    connection.execute.assert_called_once()
+
+    parameters = connection.execute.call_args.args[1]
+
+    assert parameters["run_id"] == 1
+    assert parameters["error_message"] == error_message
+
+    sql_query = str(connection.execute.call_args.args[0])
+
+    assert "FAILED" in sql_query
+    assert "finished_at" in sql_query
+    assert "error_message" in sql_query

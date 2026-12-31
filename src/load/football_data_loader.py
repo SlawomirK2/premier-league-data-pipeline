@@ -379,6 +379,85 @@ def load_match_team_stats(
             },
         )
 
+def start_etl_run(connection, source_name, season_code):
+    """Create an ETL run record and return its ID."""
+
+    result = connection.execute(
+        text("""
+            INSERT INTO ops.etl_runs (
+                source_name,
+                season_code,
+                status,
+                started_at,
+                records_extracted,
+                records_loaded
+            )
+            VALUES (
+                :source_name,
+                :season_code,
+                'RUNNING',
+                CURRENT_TIMESTAMP,
+                0,
+                0
+            )
+            RETURNING run_id
+        """),
+        {
+            "source_name": source_name,
+            "season_code": season_code,
+        },
+    )
+
+    return result.scalar_one()
+
+
+def complete_etl_run(
+    connection,
+    run_id,
+    records_extracted,
+    records_loaded,
+):
+    """Mark an ETL run as successfully completed."""
+
+    connection.execute(
+        text("""
+            UPDATE ops.etl_runs
+            SET
+                status = 'SUCCESS',
+                finished_at = CURRENT_TIMESTAMP,
+                records_extracted = :records_extracted,
+                records_loaded = :records_loaded,
+                error_message = NULL
+            WHERE run_id = :run_id
+        """),
+        {
+            "run_id": run_id,
+            "records_extracted": records_extracted,
+            "records_loaded": records_loaded,
+        },
+    )
+
+
+def fail_etl_run(connection, run_id, error_message):
+    """Mark an ETL run as failed."""
+
+    connection.execute(
+        text("""
+            UPDATE ops.etl_runs
+            SET
+                status = 'FAILED',
+                finished_at = CURRENT_TIMESTAMP,
+                error_message = :error_message
+            WHERE run_id = :run_id
+        """),
+        {
+            "run_id": run_id,
+            "error_message": str(error_message)[:5000],
+        },
+    )
+
+
+
 if __name__ == "__main__":
 
     silver_path = (
@@ -389,19 +468,36 @@ if __name__ == "__main__":
         / "premier_league_2024_2025_matches.csv"
     )
 
+    source_name = "football_data"
+    season_code = "2425"
+
     print("Reading Silver data...")
     matches = pd.read_csv(silver_path)
+
+    records_extracted = len(matches)
+    run_id = None
 
     engine = get_database_engine()
 
     try:
+        # First, create the ETL run record in its own transaction.
+        with engine.begin() as connection:
+            run_id = start_etl_run(
+                connection,
+                source_name,
+                season_code,
+            )
+
+        print(f"ETL run started. Run ID: {run_id}")
+
+        # Load warehouse data in a separate transaction.
         with engine.begin() as connection:
 
             print("Loading dimensions...")
 
             season_id = get_or_create_season(
                 connection,
-                season_code="2425",
+                season_code=season_code,
                 start_year=2024,
                 end_year=2025,
             )
@@ -419,8 +515,18 @@ if __name__ == "__main__":
                 team_ids,
             )
 
-            print("Loading completed.")
+        # Mark the run as successful in a separate transaction.
+        with engine.begin() as connection:
+            complete_etl_run(
+                connection,
+                run_id,
+                records_extracted,
+                loaded_count,
+            )
 
+        print("Loading completed.")
+        print(f"ETL run status: SUCCESS")
+        print(f"Run ID: {run_id}")
         print(f"Season ID: {season_id}")
         print(f"Teams: {len(team_ids)}")
         print(f"Matches processed: {loaded_count}")
@@ -428,6 +534,14 @@ if __name__ == "__main__":
 
     except Exception as error:
         print(f"Loading failed: {error}")
+
+        if run_id is not None:
+            try:
+                with engine.begin() as connection:
+                    fail_etl_run(connection, run_id, error)
+            except Exception as logging_error:
+                print(f"Could not update ETL run status: {logging_error}")
+
         raise
 
     finally:
