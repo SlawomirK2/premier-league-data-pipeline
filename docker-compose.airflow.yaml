@@ -1,10 +1,18 @@
 x-airflow-common: &airflow-common
-  image: apache/airflow:2.10.5
+  build:
+    context: .
+    dockerfile: Dockerfile.airflow
+  image: premier-league-airflow:2.10.5
   environment: &airflow-common-env
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-db:5432/airflow
     AIRFLOW__CORE__LOAD_EXAMPLES: "false"
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    DB_HOST: host.docker.internal
+    DB_PORT: "5433"
+    DB_NAME: ${DB_NAME}
+    DB_USER: ${DB_USER}
+    DB_PASSWORD: ${DB_PASSWORD}
   volumes:
     - ./dags:/opt/airflow/dags
     - ./src:/opt/airflow/src
