@@ -458,7 +458,7 @@ def fail_etl_run(connection, run_id, error_message):
 
 
 
-if __name__ == "__main__":
+def main():
 
     silver_path = (
         PROJECT_ROOT
@@ -546,3 +546,7 @@ if __name__ == "__main__":
 
     finally:
         engine.dispose()
+
+
+if __name__ == "__main__":
+    main()
